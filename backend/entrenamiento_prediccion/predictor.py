@@ -13,12 +13,13 @@ import logging
 import math
 import pickle
 import warnings
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import List, Dict, Any, Optional, Tuple
 
-from . import emociones_reales
+from . import emociones_reales, proyeccion_conductual
 from .imagenes import decodificar_imagen
 from .modelos_yolo import YOLO_BEST, YOLO_POSE
 
@@ -252,7 +253,8 @@ def predecir_estudiante_multimodal(
     rasgos: Dict[str, float],
     bbox_rel: Dict[str, float],
     acciones_contexto: Optional[Dict[str, float]] = None,
-    analisis_emocion: Optional[emociones_reales.AnalisisRostro] = None
+    analisis_emocion: Optional[emociones_reales.AnalisisRostro] = None,
+    contexto_sesion: Optional[Tuple[int, Optional[float]]] = None
 ) -> Dict[str, Any]:
     """
     Ejecuta el Modelo 1 (7 Emociones Universales) y el Modelo 2 (Sucesos y Riesgo Multimodal)
@@ -503,7 +505,7 @@ def predecir_estudiante_multimodal(
         "**Recomendación:** Se sugiere tutoría o acercamiento preventivo del docente."
     )
 
-    return {
+    resultado = {
         "id": estudiante_id,
         "nombre": f"Estudiante {estudiante_id}",
         "subId": f"0.{80 + (estudiante_id * 3) % 19:02d}",
@@ -543,6 +545,20 @@ def predecir_estudiante_multimodal(
             "label": "Celular (0.91)"
         } if act_celular > 0.5 else None
     }
+
+    # [MEJORA PREDICCIONES] Con la emoción del modelo real, el riesgo, la atención, las
+    # causas, las consecuencias y la narrativa salen de la evidencia (proyeccion_conductual.py)
+    # y no del modelo sintético de sucesos.
+    if analisis_emocion is not None:
+        previas, minutos = contexto_sesion or (0, None)
+        evidencia = proyeccion_conductual.Evidencia(
+            probabilidades=analisis_emocion.probabilidades, emocion=emo_estado,
+            rostro_visible=analisis_emocion.fuente != "sin_rostro",
+            celular=act_celular > 0.5, audifonos=act_audifonos > 0.5,
+            mirada_desviada=act_desvio > 0.5, cansancio=act_cansancio > 0.5,
+            rasgos=rasgos, alertas_previas=previas, minutos_sesion=minutos)
+        resultado.update(proyeccion_conductual.proyectar(evidencia, estudiante_id).campos())
+    return resultado
 
 
 MARGEN_ANALISIS_ROSTRO = 0.25  # [MEJORA EMOCIONES] margen extra para que MediaPipe vea el rostro
@@ -917,6 +933,9 @@ def procesar_captura_imagen(imagen_b64: str, contexto_externo: Optional[Dict[str
                 alumnos_con_audifonos[1] = {"label": "Audífonos"}
 
     estudiantes_resultado: List[Dict[str, Any]] = []
+    # [MEJORA PREDICCIONES] Alertas ya guardadas en esta sesión (reincidencia)
+    contexto_sesion = proyeccion_conductual.alertas_recientes(
+        proyeccion_conductual.ruta_historial(), datetime.now())
 
     for idx, cand in enumerate(candidatos_personas, start=1):
         x1, y1, x2, y2 = cand["x1"], cand["y1"], cand["x2"], cand["y2"]
@@ -972,7 +991,8 @@ def procesar_captura_imagen(imagen_b64: str, contexto_externo: Optional[Dict[str
             if ("postura_cansancio" in acciones_lista or "durmiendo" in acciones_lista) and (total_est == 1 or target_estudiante_id == idx):
                 ctx_alumno["accion_postura_cansancio"] = 1.0
 
-        est = predecir_estudiante_multimodal(idx, rasgos, bbox_rel, ctx_alumno, analisis_emocion=analisis)
+        est = predecir_estudiante_multimodal(idx, rasgos, bbox_rel, ctx_alumno, analisis_emocion=analisis,
+                                             contexto_sesion=contexto_sesion)
         if tiene_celular and distractor_box is not None:
             est["distractor"] = True
             est["distractorBox"] = distractor_box
