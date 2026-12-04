@@ -18,6 +18,7 @@ from pathlib import Path
 from threading import Lock
 from typing import List, Dict, Any, Optional, Tuple
 
+from . import emociones_reales
 from .imagenes import decodificar_imagen
 from .modelos_yolo import YOLO_BEST, YOLO_POSE
 
@@ -84,6 +85,8 @@ def _diagnostico_predictivo(ejecutado=False):
             "carga": _CARGA_PICKLE.get(ruta.name, "pendiente"),
             "inferencia": "ejecutada" if cargado and ejecutado else "no_ejecutada",
         }
+    # [MEJORA EMOCIONES] Modelos entrenados con rostros reales (emociones_reales.py)
+    salida["emociones_reales"] = emociones_reales.diagnostico()
     return salida
 
 
@@ -248,11 +251,17 @@ def predecir_estudiante_multimodal(
     estudiante_id: int,
     rasgos: Dict[str, float],
     bbox_rel: Dict[str, float],
-    acciones_contexto: Optional[Dict[str, float]] = None
+    acciones_contexto: Optional[Dict[str, float]] = None,
+    analisis_emocion: Optional[emociones_reales.AnalisisRostro] = None
 ) -> Dict[str, Any]:
     """
     Ejecuta el Modelo 1 (7 Emociones Universales) y el Modelo 2 (Sucesos y Riesgo Multimodal)
     fusionando el rostro detectado con la acción reportada/detectada del estudiante.
+
+    [MEJORA EMOCIONES] Si llega analisis_emocion (modelo entrenado con rostros reales),
+    sus probabilidades se usan tal cual: la acción (celular, cansancio) ya no altera la
+    emoción medida, y si no es concluyente se informa así en vez de forzar una etiqueta.
+    Sin analisis_emocion se mantiene el camino histórico del modelo sintético.
     """
     _cargar_modelos()
 
@@ -270,7 +279,12 @@ def predecir_estudiante_multimodal(
     rasgos_faciales = dict(rasgos, head_pitch=head_pitch_val)
     X_facial = np.array([[rasgos_faciales[nombre] for nombre in RASGOS_FACIALES]])
 
-    if _MODELO_FACIAL is not None:
+    if analisis_emocion is not None:
+        pr = analisis_emocion.probabilidades
+        p_neu, p_fel, p_tri, p_eno, p_mie, p_sor, p_dis = (
+            pr["neutral"], pr["felicidad"], pr["tristeza"], pr["enojo"],
+            pr["miedo"], pr["sorpresa"], pr["disgusto"])
+    elif _MODELO_FACIAL is not None:
         probs_7 = _MODELO_FACIAL.predict_proba(X_facial)[0]
         # Índices: 0: Neutral, 1: Felicidad, 2: Tristeza, 3: Enojo, 4: Miedo, 5: Sorpresa, 6: Disgusto
         p_neu = float(probs_7[0])
@@ -285,7 +299,10 @@ def predecir_estudiante_multimodal(
         p_neu, p_fel, p_tri, p_eno, p_mie, p_sor, p_dis = 0.72, 0.12, 0.04, 0.03, 0.05, 0.02, 0.02
 
     # Ajuste por acción externa: si está con celular o cansancio extremo, se refuerza la desatención
-    if act_celular > 0.5:
+    # (solo en el camino histórico: con el modelo real la emoción es la medida)
+    if analisis_emocion is not None:
+        pass
+    elif act_celular > 0.5:
         p_neu = max(0.04, p_neu * 0.20)
         p_mie = min(0.65, p_mie + 0.32)
         p_eno = min(0.45, p_eno + 0.22)
@@ -355,6 +372,16 @@ def predecir_estudiante_multimodal(
         "disgusto": "Disgusto / Rechazo (🤢)"
     }
     emo_dominante_nombre = nombres_formato_7[emo_max]
+    # emo_estado: emoción en la que se apoyan estado y causas (None si no es concluyente)
+    emo_estado: Optional[str] = emo_max
+    if analisis_emocion is not None:
+        emo_estado = analisis_emocion.dominante
+        if analisis_emocion.fuente == "sin_rostro":
+            emo_dominante_nombre = "Rostro no visible de frente (sin emoción medida)"
+        elif emo_estado is None:
+            emo_dominante_nombre = f"No concluyente (posible {nombres_formato_7[emo_max].split(' (')[0].lower()})"
+        else:
+            emo_dominante_nombre = nombres_formato_7[emo_estado]
 
     # Determinación de la acción y etiqueta de estado
     if act_celular > 0.5:
@@ -382,24 +409,30 @@ def predecir_estudiante_multimodal(
         accion_detectada_str = "Foco visual evasivo hacia los lados"
         estado_clase = "status-distraido"
         tipo_atencion = "attention-fill-amber"
-    elif emo_max == "enojo":
+    elif emo_estado == "enojo":
         estado_rapido = "Tensión / Frustración con el tema"
         accion_detectada_str = "Gesto de molestia o bloqueo cognitivo"
         estado_clase = "status-fatiga"
         tipo_atencion = "attention-fill-amber"
-    elif emo_max == "miedo":
+    elif emo_estado == "miedo":
         estado_rapido = "Estrés / Ansiedad evaluativa"
         accion_detectada_str = "Tensión facial por evaluación cercana"
         estado_clase = "status-fatiga"
         tipo_atencion = "attention-fill-amber"
-    elif emo_max == "tristeza":
+    elif emo_estado == "tristeza":
         estado_rapido = "Decaimiento / Bajo ánimo"
         accion_detectada_str = "Desconexión emocional pasiva"
         estado_clase = "status-distraido"
         tipo_atencion = "attention-fill-amber"
-    elif emo_max == "felicidad":
+    elif emo_estado == "felicidad":
         estado_rapido = "Motivado y Participativo"
         accion_detectada_str = "Receptividad activa en clase"
+        estado_clase = "status-concentrado"
+        tipo_atencion = "attention-fill-green"
+    elif emo_estado is None:
+        # [MEJORA EMOCIONES] Sin distractores y sin una emoción clara: no se afirma concentración
+        estado_rapido = "Sin distractores (expresión no concluyente)"
+        accion_detectada_str = "Sin distractores visibles"
         estado_clase = "status-concentrado"
         tipo_atencion = "attention-fill-green"
     else:
@@ -413,13 +446,13 @@ def predecir_estudiante_multimodal(
     if act_celular > 0.5 or act_audifonos > 0.5 or prob_distraccion_ext > 50:
         causas.append({"texto": "Atención retenida por urgencia o conversación externa en el móvil", "prob": round(prob_distraccion_ext)})
         causas.append({"texto": "Desconexión del hilo de la clase por estímulo distractor", "prob": round(prob_distraccion_ext * 0.88)})
-    elif emo_max in ("tristeza", "disgusto"):
+    elif emo_estado in ("tristeza", "disgusto"):
         causas.append({"texto": "Posible conflicto personal o mal momento emocional previo a clase", "prob": round(prob_conflicto)})
         causas.append({"texto": "Desmotivación o frustración por resultados académicos recientes", "prob": round(prob_conflicto * 0.88)})
-    elif emo_max in ("enojo", "disgusto"):
+    elif emo_estado in ("enojo", "disgusto"):
         causas.append({"texto": "Bloqueo o frustración frente a la dificultad del tema actual", "prob": round(prob_frustracion)})
         causas.append({"texto": "Inconformidad o tensión acumulada al ingresar al aula", "prob": round(prob_frustracion * 0.85)})
-    elif emo_max == "miedo":
+    elif emo_estado == "miedo":
         causas.append({"texto": "Presión crítica por entrega pendiente o examen cercano", "prob": round(prob_presion)})
         causas.append({"texto": "Sobrecarga académica acumulada en la semana", "prob": round(prob_presion * 0.86)})
     elif act_cansancio > 0.5 or prob_desvelo > 50:
@@ -456,8 +489,14 @@ def predecir_estudiante_multimodal(
         nivel_riesgo_str = "Riesgo de Desempeño: CRÍTICO / ALTO"
         alerta_examen = "ALTO RIESGO DE DESAPROBACIÓN ('JALAR'). La distracción o decaimiento recurrente compromete severamente el examen parcial."
 
+    if emo_estado is not None:
+        descripcion_rostro = f"reconocimiento facial de {emo_dominante_nombre.lower()}"
+    elif analisis_emocion is not None and analisis_emocion.fuente == "sin_rostro":
+        descripcion_rostro = "el rostro de perfil o no visible en la captura (sin emoción medida)"
+    else:
+        descripcion_rostro = "una expresión facial no concluyente"
     narrativa = (
-        f"El Estudiante {estudiante_id} presenta reconocimiento facial de {emo_dominante_nombre.lower()} "
+        f"El Estudiante {estudiante_id} presenta {descripcion_rostro} "
         f"con atención estimada en {nivel_atencion}%, detectándose '{accion_detectada_str.lower()}'. "
         f"A partir de este contexto multimodal, se infiere como causa previa principal: '{causas[0]['texto'].lower()}', "
         f"con una probabilidad calculada del {round(prob_jalar_parcial)}% de jalar el examen parcial sin intervención. "
@@ -481,7 +520,10 @@ def predecir_estudiante_multimodal(
             "miedo": round(p_mie * 100, 1),
             "sorpresa": round(p_sor * 100, 1),
             "disgusto": round(p_dis * 100, 1),
-            "dominante": emo_dominante_nombre
+            "dominante": emo_dominante_nombre,
+            # [MEJORA EMOCIONES] confiable: la emoción superó umbral y margen
+            "confiable": analisis_emocion is not None and emo_estado is not None,
+            "fuente": analisis_emocion.fuente if analisis_emocion is not None else "modelo_sintetico"
         },
         "causas": causas,
         "consecuencias": consecuencias,
@@ -501,6 +543,47 @@ def predecir_estudiante_multimodal(
             "label": "Celular (0.91)"
         } if act_celular > 0.5 else None
     }
+
+
+MARGEN_ANALISIS_ROSTRO = 0.25  # [MEJORA EMOCIONES] margen extra para que MediaPipe vea el rostro
+
+
+def _caja_cabeza(cand: Dict[str, Any], w_img: int, h_img: int) -> Tuple[int, int, int, int]:
+    """Región de la cabeza del alumno (misma regla que usaba el predictor)."""
+    x1, y1, x2, y2 = cand["x1"], cand["y1"], cand["x2"], cand["y2"]
+    if cand["tipo"] == "haar_face":
+        return x1, y1, x2, y2
+    w_box = max(20, x2 - x1)
+    h_box = max(20, y2 - y1)
+    keypoints = cand.get("keypoints")
+    if keypoints is not None and len(keypoints) >= 5:
+        # Delimitar cabeza según keypoints de ojos, orejas y nariz
+        pts_head = [p for p in keypoints[:5] if p[2] > 0.2]
+        if len(pts_head) >= 2:
+            hx1 = max(0, int(min(p[0] for p in pts_head) - w_box * 0.15))
+            hx2 = min(w_img, int(max(p[0] for p in pts_head) + w_box * 0.15))
+            hy1 = max(0, int(min(p[1] for p in pts_head) - h_box * 0.10))
+            hy2 = min(h_img, int(max(p[1] for p in pts_head) + h_box * 0.15))
+            return hx1, hy1, max(hx1 + 20, hx2), max(hy1 + 20, hy2)
+    # Región superior del torso
+    return x1, y1, x2, max(y1 + 20, int(y1 + h_box * 0.40))
+
+
+def _ampliar_caja(caja: Tuple[int, int, int, int], margen: float, w_img: int, h_img: int) -> Tuple[int, int, int, int]:
+    x1, y1, x2, y2 = caja
+    mx, my = int((x2 - x1) * margen), int((y2 - y1) * margen)
+    return max(0, x1 - mx), max(0, y1 - my), min(w_img, x2 + mx), min(h_img, y2 + my)
+
+
+def _analizar_emocion_real(roi: np.ndarray, head_pitch: float,
+                           es_rostro: bool) -> Optional[emociones_reales.AnalisisRostro]:
+    """Si el modelo real falla, se sigue con el camino histórico (nunca se cae la predicción)."""
+    try:
+        return emociones_reales.analizar_rostro(roi, head_pitch, es_rostro=es_rostro)
+    except Exception as error:  # noqa: BLE001
+        logger.warning("Análisis de emociones con modelo real fallido: %s", error)
+        return None
+
 
 def procesar_captura_imagen(imagen_b64: str, contexto_externo: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
@@ -849,29 +932,21 @@ def procesar_captura_imagen(imagen_b64: str, contexto_externo: Optional[Dict[str
 
         # Extracción de la región facial
         keypoints = cand.get("keypoints")
-        if cand["tipo"] == "haar_face":
-            roi_face = img[y1:y2, x1:x2]
-        elif keypoints is not None and len(keypoints) >= 5:
-            # Delimitar cabeza según keypoints de ojos, orejas y nariz
-            pts_head = [p for p in keypoints[:5] if p[2] > 0.2]
-            if len(pts_head) >= 2:
-                hx1 = max(0, int(min(p[0] for p in pts_head) - w_box * 0.15))
-                hx2 = min(w_img, int(max(p[0] for p in pts_head) + w_box * 0.15))
-                hy1 = max(0, int(min(p[1] for p in pts_head) - h_box * 0.10))
-                hy2 = min(h_img, int(max(p[1] for p in pts_head) + h_box * 0.15))
-                roi_face = img[hy1:max(hy1 + 20, hy2), hx1:max(hx1 + 20, hx2)]
-            else:
-                # Región superior del torso
-                hy2 = int(y1 + h_box * 0.40)
-                roi_face = img[y1:max(y1 + 20, hy2), x1:x2]
-        else:
-            hy2 = int(y1 + h_box * 0.40)
-            roi_face = img[y1:max(y1 + 20, hy2), x1:x2]
+        caja_cabeza = _caja_cabeza(cand, w_img, h_img)
+        roi_face = img[caja_cabeza[1]:caja_cabeza[3], caja_cabeza[0]:caja_cabeza[2]]
 
         if roi_face.size == 0:
             roi_face = img[y1:y2, x1:x2]
 
         rasgos = _extraer_rasgos_faciales(roi_face, bbox_rel, keypoints)
+
+        # [MEJORA EMOCIONES] Emoción y rasgos medidos con modelos entrenados en rostros
+        # reales; la región se amplía para que MediaPipe vea el rostro completo.
+        ax1, ay1, ax2, ay2 = _ampliar_caja(caja_cabeza, MARGEN_ANALISIS_ROSTRO, w_img, h_img)
+        analisis = _analizar_emocion_real(
+            img[ay1:ay2, ax1:ax2], rasgos["head_pitch"], cand["tipo"] == "haar_face")
+        if analisis is not None and analisis.rasgos is not None:
+            rasgos = analisis.rasgos
 
         # Contexto multimodal ESTRICTAMENTE INDIVIDUAL para este alumno
         ctx_alumno: Dict[str, float] = {}
@@ -897,7 +972,7 @@ def procesar_captura_imagen(imagen_b64: str, contexto_externo: Optional[Dict[str
             if ("postura_cansancio" in acciones_lista or "durmiendo" in acciones_lista) and (total_est == 1 or target_estudiante_id == idx):
                 ctx_alumno["accion_postura_cansancio"] = 1.0
 
-        est = predecir_estudiante_multimodal(idx, rasgos, bbox_rel, ctx_alumno)
+        est = predecir_estudiante_multimodal(idx, rasgos, bbox_rel, ctx_alumno, analisis_emocion=analisis)
         if tiene_celular and distractor_box is not None:
             est["distractor"] = True
             est["distractorBox"] = distractor_box

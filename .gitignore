@@ -58,6 +58,7 @@ datasets/
 *.pt
 *.pth
 *.onnx
+*.task
 *.npz
 *.npy
 *.pkl
